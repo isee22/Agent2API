@@ -117,16 +117,22 @@ const INFLIGHT_WAIT_MS: u64 = 45_000;
 pub(super) const MAX_ROUTE_ATTEMPTS_PER_ROUND: usize = 100;
 
 /// 路由重试轮数：一轮把当前可用候选扫完，轮末等 3 秒再扫下一轮。
-pub(super) const MAX_ROUTE_ROUNDS: usize = 3;
+/// 第二轮结束后转入排队，最多等 `queue_wait_seconds`（默认 300 秒）。
+pub(super) const MAX_ROUTE_ROUNDS: usize = 2;
 
 /// 轮与轮之间的等待时间（给瞬时错误、并发释放和状态刷新留窗口）。
 pub(super) const ROUTE_ROUND_WAIT_MS: u64 = 3_000;
 
 /// 选路循环的最大尝试数（防病态数据下的无限回环）。
 ///
-/// 100 个账号 × 3 轮 = 300 次；不能再用旧的 100 总上限，否则 100 个账号
+/// 100 个账号 × 2 轮 = 200 次；不能再用旧的 100 总上限，否则 100 个账号
 /// 刚好一轮就结束，根本到不了第二轮。
 pub(super) const MAX_ROUTE_ATTEMPTS: usize = MAX_ROUTE_ATTEMPTS_PER_ROUND * MAX_ROUTE_ROUNDS;
+
+/// 选路循环的迭代上限，不是上游发送次数上限：2 轮扫描之后再排队 300 秒、
+/// 每 3 秒醒一次，仍需要约 100 次循环。给 `MAX_ROUTE_ATTEMPTS` 留 200 次
+/// 排队轮询余量，避免「账号刚扫满两轮，循环次数先用完，队列一次都没等到」。
+pub(super) const MAX_ROUTE_LOOP_ITERATIONS: usize = MAX_ROUTE_ATTEMPTS + 200;
 
 /// 在途请求的完成信号（去重队列用）。
 ///

@@ -378,3 +378,30 @@ fn cooldown_cap_recovery_events_name_the_scope_that_was_cleared() {
     // 什么都没解除：不发事件
     assert!(events(cleared(false, false, false), false).is_empty());
 }
+
+
+#[test]
+fn route_queue_only_waits_for_recoverable_blockers() {
+    use serde_json::json;
+    let error = |snapshot: serde_json::Value| {
+        crate::server::errors::GatewayError::with_status(503, "route empty")
+            .with_code("route_empty").with_route_snapshot(snapshot)
+    };
+    assert!(select_error_can_queue(&error(json!({"blockedByReason": {"limiter": 2}}))));
+    assert!(select_error_can_queue(&error(json!({"blockedByReason": {"cooldown": 1}}))));
+    assert!(select_error_can_queue(&error(json!({"blockedByReason": {"breaker": 1}}))));
+    // 全禁用/无凭证不是「等一会儿会恢复」：不该把请求扣在队列里五分钟。
+    assert!(!select_error_can_queue(&error(json!({"blockedByReason": {"disabled": 3}}))));
+    assert!(!select_error_can_queue(&error(json!({"blockedByReason": {}}))));
+}
+
+#[test]
+fn route_queue_timeout_message_matches_two_round_budget() {
+    let error = crate::server::errors::GatewayError::with_status(503, "busy")
+        .with_code("account_busy");
+    let timed_out = route_queue_timeout_error(&error, 300);
+    assert_eq!(timed_out.status_code, 503);
+    assert_eq!(timed_out.code.as_deref(), Some("route_unavailable"));
+    assert!(timed_out.message.contains("连续 2 轮"));
+    assert!(timed_out.message.contains("300 秒"));
+}

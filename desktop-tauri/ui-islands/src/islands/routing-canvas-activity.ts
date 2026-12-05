@@ -17,7 +17,12 @@ function summarize(rows: ReplayRow[], model: string, groupId?: string): RoutingC
   for (const row of rows) {
     const key = requestKey(row)
     if (seen.has(key) || !isTraceRunning(row) || model && requestModel(row).toLowerCase() !== model) continue
-    if (groupId && row.route?.configSnapshot?.groupId !== groupId) continue
+    // 成功请求的 route 在库里是摘要（`configSnapshot` 被裁掉），不能只认
+    // `configSnapshot.groupId`，否则自定义路由组页会一条流动都画不出来，
+    // 只有不传 groupId 的默认路由页显示。优先读顶层 groupId；两者都没有时
+    // 交给 model 过滤兜底，不要因为字段缺失把整组流量排掉。
+    const rowGroupId = row.route?.groupId || row.route?.configSnapshot?.groupId
+    if (groupId && rowGroupId && rowGroupId !== groupId) continue
     seen.add(key)
     activity.running++
     const attempt = traceAttempts(row).at(-1)

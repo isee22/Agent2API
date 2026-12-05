@@ -57,7 +57,7 @@ pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_
     sticky: StickyContext<'_>, exhausted: &mut bool) -> bool {
     // `exhausted` 只表达「本队列确实没有下一个可用对象，而且这个错误值得
     // 等下一轮再试」；硬终止、指定账号、回放拦截、以及 400/401 这类不可靠
-    // 等待恢复的失败都不会把它置 true，调用方因此不会误重试三轮。
+    // 等待恢复的失败都不会把它置 true，调用方因此不会误重试两轮。
     *exhausted = false;
     // 失败即解除会话绑定：粘性只在成功时建立，绑着一个刚失败的候选只会让
     // 同一会话的下一条请求先撞一次同样的错误（429 时表现为「每次都先吃一个
@@ -220,7 +220,7 @@ pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_
         // 只有「等一会儿还可能恢复」的失败才进入下一轮：429 / 408 / 425 /
         // 5xx / 网络错误。400 / 401 / 403 / 404 / 409 这类跟请求或账号状态
         // 绑定的失败，如果没有下一个候选，应把上游原响应透传回去；否则一个
-        // 单账号自定义上游的 400 会被重试三轮、最后变成 503，破坏协议语义。
+        // 单账号自定义上游的 400 会被重试两轮、最后变成 503，破坏协议语义。
         *exhausted = matches!(error.status_code, 0 | 408 | 425 | 429)
             || (500..600).contains(&error.status_code);
         return stop(&format!(

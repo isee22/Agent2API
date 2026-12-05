@@ -106,7 +106,7 @@ use super::{
     account_display, account_label, cancellation, connections::ConnectionGuard, describe_proxy,
     refusal, rotate, ForwardOutcome, InFlightGuard, RouteTarget,
     UpstreamService,
-    MAX_ROUTE_ATTEMPTS, MAX_ROUTE_ROUNDS, ROUTE_ROUND_WAIT_MS,
+    MAX_ROUTE_ATTEMPTS, MAX_ROUTE_LOOP_ITERATIONS, MAX_ROUTE_ROUNDS, ROUTE_ROUND_WAIT_MS,
 };
 
 #[cfg(test)]
@@ -200,8 +200,8 @@ pub(super) fn take_switch(switches_left: &mut usize, total: usize) -> bool {
     true
 }
 
-/// 一轮候选扫完之后：前两轮等 3 秒再清空本轮已试集合重扫；第三轮不再重扫，
-/// 转入最后的并发准入队列（是否真的能排队由 `account_admission` 判定）。
+/// 一轮候选扫完之后：第一轮等 3 秒再清空本轮已试集合重扫；第二轮之后不再
+/// 重扫，转入统一排队（并发满等槽位，冷却/熔断/限制器等恢复），最多 5 分钟。
 ///
 /// `exhausted` 只会在 `finish_failure` 确认「没有下一个可用对象，且错误属于
 /// 429/408/425/5xx/网络这类等一会儿可能恢复的失败」时置 true；硬终止 /
@@ -228,12 +228,13 @@ async fn route_round_after_exhaustion(
         return Ok(true);
     }
     *queue_phase = true;
-    // 第三轮结束后保留 `tried_ids`：已经试过的账号不再给第 4 次机会；
-    // 只有「并发已满、从未被扫到」的候选还能进入准入队列等槽位。
+    // 保留 `tried_ids`：两轮已经试过的账号不再在排队阶段回试 —— 否则「2 轮」
+    // 会变成「2 轮 + 5 分钟里无限回试」，余额不足 / 已熔断的账号会被再次撞上。
+    // 并发满和冷却/熔断/限制器中的账号本来就不在 tried 里，不需要清空才能恢复。
     *switches_left = switch_total;
     let queue_wait = crate::server::core::runtime_capacity::limits().queue_wait_seconds;
     logging::console_line("[Upstream]", &format!(
-        "路由 {} 轮候选均耗尽：转入并发准入队列，等待槽位最多 {} 秒；没有并发满的候选则直接 429",
+        "路由 {} 轮候选均耗尽：进入统一排队，最多等待 {} 秒；并发/冷却/熔断/限制器恢复即重试",
         MAX_ROUTE_ROUNDS, queue_wait));
     Ok(true)
 }
@@ -251,9 +252,9 @@ async fn wait_route_round(ctx: &ProviderContext<'_>) -> Result<(), GatewayError>
     }
 }
 
-fn route_rounds_exhausted_error(error: &GatewayError) -> GatewayError {
-    let mut out = GatewayError::with_status(429,
-        "连续 3 轮路由均未找到可用账号，且当前没有并发已满、可排队等待的候选；请稍后重试")
+fn route_queue_timeout_error(error: &GatewayError, wait_seconds: u64) -> GatewayError {
+    let mut out = GatewayError::with_status(503,
+        format!("连续 {} 轮路由均未找到可用账号，已排队等待 {} 秒仍无可用账号；请稍后重试", MAX_ROUTE_ROUNDS, wait_seconds))
         .with_code("route_unavailable").with_retry_after_seconds(1);
     if let Some(snapshot) = error.route_snapshot() {
         out = out.with_route_snapshot(snapshot.clone());
@@ -263,6 +264,23 @@ fn route_rounds_exhausted_error(error: &GatewayError) -> GatewayError {
 
 fn select_error_can_wait_round(error: &GatewayError) -> bool {
     matches!(error.code.as_deref(), Some("route_empty" | "routing_cooldown" | "account_cooling_down"))
+}
+
+/// 第二轮之后能不能继续排队等恢复。`route_empty` 只有在被跳过原因里出现
+/// cooldown / breaker / limiter 时才等；全禁用、无凭证、没有模型权限属于
+/// 永久不可用，等 5 分钟也不会变，应立即返回原错误。
+fn select_error_can_queue(error: &GatewayError) -> bool {
+    match error.code.as_deref() {
+        Some("account_busy" | "routing_cooldown" | "account_cooling_down") => true,
+        Some("route_empty") => {
+            let Some(snapshot) = error.route_snapshot() else { return false; };
+            let count = |key: &str| snapshot.get("blockedByReason")
+                .and_then(Value::as_object).and_then(|map| map.get(key))
+                .and_then(Value::as_u64).unwrap_or(0);
+            count("cooldown") > 0 || count("breaker") > 0 || count("limiter") > 0
+        }
+        _ => false,
+    }
 }
 
 /// 失败处理统一入口：先跑统一错误规则，再决定是继续换号、进入下一轮，
@@ -807,10 +825,12 @@ async fn attempt_queue(
     }
     let mut conversation_ids = None;
     let mut tried_ids: Vec<String> = Vec::new();
-    // 一轮 = 把当前可用候选扫一遍。前两轮扫完等 3 秒重扫，第三轮之后进入
-    // 并发准入队列；这样 100 个账号不会在旧的 100 次总上限下「刚好一轮就结束」。
+    // 一轮 = 把当前可用候选扫一遍。第一轮扫完等 3 秒重扫；第二轮之后进入
+    // 统一排队：并发满等槽位，冷却/熔断/限制器等恢复，最多 5 分钟。
     let mut route_round = 1usize;
     let mut queue_phase = false;
+    let queue_wait_seconds = crate::server::core::runtime_capacity::limits().queue_wait_seconds;
+    let mut queue_deadline: Option<std::time::Instant> = None;
     // ── 两份独立的预算（见 config::RetrySettings）─────────────────────
     //   - `budget`：同一个账号上还能**原地重发**几次。整份请求共用一份，
     //     由 `send_with_retry` 逐次扣减 —— 于是它天然花在「第一个真正发出去的
@@ -845,11 +865,11 @@ async fn attempt_queue(
     decision["errorPolicyConfig"] = json!({ "revision": config::error_policy::revision(&ctx.error_policy),
         "resends": budget.total, "switches": switch_total, "waitBudgetSeconds": ctx.error_policy.settings.wait_budget_seconds });
     // 路由轮次与最终排队预算是两套独立口径：`switches` 是一轮内的换号上限，
-    // `maxAttempts` 是 3 轮的总硬上限，`queueWaitSeconds` 是第 3 轮后的准入排队。
+    // `maxAttempts` 是 2 轮的总硬上限，`queueWaitSeconds` 是第 2 轮后的统一排队。
     decision["routeRetryConfig"] = json!({
         "rounds": MAX_ROUTE_ROUNDS, "roundWaitMs": ROUTE_ROUND_WAIT_MS,
         "maxAttempts": MAX_ROUTE_ATTEMPTS,
-        "queueWaitSeconds": crate::server::core::runtime_capacity::limits().queue_wait_seconds,
+        "queueWaitSeconds": queue_wait_seconds,
     });
     ctx.telemetry.set_route_decision(decision);
     // ── 系统提示词的降级标记（对应参考项目的 `degradedApplied`）────────
@@ -882,9 +902,17 @@ async fn attempt_queue(
     // 标签是必需的：下面「429 降级到下一个账号」发生在**内层发送循环**里，
     // 裸 `continue` 会回到内层（用同一个账号再发一次，正好是要避免的事）。
     // `continue 'accounts` 才表达「换队列里的下一个账号」。
-    'accounts: for _ in 0..=MAX_ROUTE_ATTEMPTS {
+    'accounts: for _ in 0..=MAX_ROUTE_LOOP_ITERATIONS {
         if ctx.telemetry.replay_guard().blocked() {
             return Err(last_error.unwrap_or_else(super::replay_guard::blocked_error));
+        }
+        // 排队时限从进入 queue_phase 的那次选路开始算；`account_admission`
+        // 自己的槽位等待也读同一个 `queue_wait_seconds`，两边不会叠加成 10 分钟。
+        if queue_phase && queue_deadline.is_none() {
+            queue_deadline = Some(std::time::Instant::now()
+                + std::time::Duration::from_secs(queue_wait_seconds));
+            logging::console_line("[Upstream]", &format!(
+                "路由进入统一排队，最多等待 {} 秒", queue_wait_seconds));
         }
         // ── 手动终止：每一轮选路之前先看令牌 ────────────────────────
         // 覆盖「回到循环」的所有时刻：去重排队、退避睡眠、换号顺延、上游
@@ -905,9 +933,8 @@ async fn attempt_queue(
                 if let Some(snapshot) = error.route_snapshot() {
                     ctx.telemetry.set_route_decision(snapshot.clone());
                 }
-                // 选路阶段也可能「一个都选不出来」（全冷却 / 全熔断 / 全被限制器
-                // 拦下）。这同样算一轮扫完：前两轮等 3 秒再扫，第三轮仍空则按
-                // 约定 429；并发满不在这里处理，交给准入队列等槽位。
+                // 第一轮选路为空：等 3 秒重扫。第二轮之后不再按轮次直接 429，
+                // 而是进入统一排队，等并发槽位 / 冷却 / 熔断 / 限制器恢复。
                 if route_round < MAX_ROUTE_ROUNDS && select_error_can_wait_round(&error) {
                     logging::console_line("[Upstream]", &format!(
                         "路由第 {}/{} 轮选路为空（{}），等待 {}ms 后重扫",
@@ -918,12 +945,33 @@ async fn attempt_queue(
                     switches_left = switch_total;
                     continue 'accounts;
                 }
-                // 第三轮之后队列只剩「全部不可用」，且没有并发满的候选可排：
-                // 按约定直接 429，不再把 route_empty 伪装成 503。
-                if (queue_phase || route_round >= MAX_ROUTE_ROUNDS)
-                    && error.code.as_deref() == Some("route_empty")
-                {
-                    return Err(route_rounds_exhausted_error(&error));
+                if queue_phase || route_round >= MAX_ROUTE_ROUNDS {
+                    if !queue_phase {
+                        queue_phase = true;
+                        // 同 `route_round_after_exhaustion`：保留已试集合，
+                        // 排队阶段只等并发槽位 / 未被试过的冷却账号恢复。
+                        queue_deadline = Some(std::time::Instant::now()
+                            + std::time::Duration::from_secs(queue_wait_seconds));
+                        logging::console_line("[Upstream]", &format!(
+                            "路由 {} 轮未选出账号（{}），进入统一排队，最多等待 {} 秒",
+                            MAX_ROUTE_ROUNDS, error.message, queue_wait_seconds));
+                    }
+                    // `account_busy` 由 `account_admission` 自己等槽位；它返回时
+                    // 已经用完了同一份 queue 预算，不要再叠加一轮 5 分钟。
+                    if error.code.as_deref() == Some("account_busy") {
+                        return Err(route_queue_timeout_error(&error, queue_wait_seconds));
+                    }
+                    if select_error_can_queue(&error) {
+                        let deadline = queue_deadline.get_or_insert_with(|| {
+                            std::time::Instant::now()
+                                + std::time::Duration::from_secs(queue_wait_seconds)
+                        });
+                        if std::time::Instant::now() >= *deadline {
+                            return Err(route_queue_timeout_error(&error, queue_wait_seconds));
+                        }
+                        wait_route_round(ctx).await?;
+                        continue 'accounts;
+                    }
                 }
                 return Err(error);
             }

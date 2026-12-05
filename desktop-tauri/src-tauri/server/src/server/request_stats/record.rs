@@ -870,15 +870,19 @@ fn stored_route(route: Value, failed: bool) -> Value {
     // 非 2xx 一律全量；Null / 非对象（旧行、没走到选路）原样返回
     if failed || !route.is_object() { return route; }
     let Some(object) = route.as_object() else { return route };
+    let snapshot = object.get("configSnapshot").and_then(Value::as_object);
     let mut kept = serde_json::Map::new();
     // 小字段 + 非选路的三份改写记录（`visionCompatibility` 还要给
-    // `normalize` 判「辅助识图是否已计费」，绝不能丢）
+    // `normalize` 判「辅助识图是否已计费」，绝不能丢）。`groupId/groupName`
+    // 只留顶层小字段，不保留整份 `configSnapshot`：路由画布的“流动连线”
+    // 按路由组过滤时需要它，而 configSnapshot 有 6 KB 上下。
     for key in [
         "scope", "strategy", "sticky", "stickyHit", "picked", "pickedCandidate",
         "orderedTotal", "blockedTotal", "queuedTotal", "blockedByReason",
         "visionCompatibility", "compactRoute", "titleRoute", "errorPolicyConfig",
+        "groupId", "groupName",
     ] {
-        if let Some(value) = object.get(key) {
+        if let Some(value) = object.get(key).or_else(|| snapshot.and_then(|map| map.get(key))) {
             kept.insert(key.to_string(), value.clone());
         }
     }

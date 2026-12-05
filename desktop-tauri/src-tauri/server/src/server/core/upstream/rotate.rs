@@ -1218,6 +1218,17 @@ fn decision_json(
 /// 决策快照里每份清单的硬顶（防爆，正常队列几十个成员碰不到）。
 const DECISION_LIST_CAP: usize = 200;
 
+/// 单账号限制器判定（供准入层的最后防线使用；正常批量过滤走
+/// [`filter_limiter_blocked`]，两处共用同一份内存事实与同一套规则评估）。
+pub(super) fn limiter_blocks(account: &Value, keys: &routing::CooldownKeys<'_>) -> bool {
+    let facts = crate::server::core::limiter::sources::facts();
+    let counts = crate::server::core::limiter::counter::facts();
+    let mut free_cache = crate::server::core::limiter::evaluate::FreeModelCache::default();
+    crate::server::core::limiter::evaluate::blocked_cached(
+        account, &keys.for_account(account), &facts, &counts, logging::now_ms(), &mut free_cache,
+    )
+}
+
 /// 限制器软跳过的候选剔除：**余额不足**（限制器余额 skip 规则命中：最近读数
 /// 低于阈值）或 **Token 限额**（Token skip 规则命中：当前重置窗口内消耗已达
 /// 阈值）的账号在进选路**之前**整体拿掉 —— 三级选择（正常选路 / 兜底等恢复 /

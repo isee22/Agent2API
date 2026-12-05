@@ -37,6 +37,32 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
             Ok(target) if target.account_id.is_none() && excluded.len() > tried.len() => {},
             Ok(target) => {
                 if let Some(decision) = &target.decision { last_snapshot = Some(decision.clone()); }
+                // 最后一道防线：限制器命中的账号绝不能再发出去。正常路径在
+                // `filter_limiter_blocked` 已经剔除；这里兜住「选路之后、切换
+                // 之前余额/额度刚好跌到阈值」以及旧缓存漏判的情况 —— 否则会
+                // 再吃一次 402/429，还会把健康的账号推进熔断。
+                if pinned.is_none() {
+                    if let Some(account) = target.account.as_ref() {
+                        if rotate::limiter_blocks(account, keys) {
+                            if let Some(key) = target.attempt_key() { excluded.push(key); }
+                            immediate_rebinds += 1;
+                            crate::server::logging::log_with_level("[Upstream]", &format!(
+                                "限制器账号仍被选路命中：{}，已拦回重排",
+                                account.get("name").and_then(Value::as_str)
+                                    .or_else(|| account.get("account").and_then(Value::as_str))
+                                    .unwrap_or("未知账号")
+                            ), "warn");
+                            if immediate_rebinds <= MAX_IMMEDIATE_REBINDS
+                                && excluded.len().saturating_sub(tried.len()) < super::MAX_ROUTE_ATTEMPTS {
+                                continue;
+                            }
+                            let mut error = GatewayError::with_status(503, "当前路由内的账号均被限制器拦下，无账号可转发")
+                                .with_code("route_limiter_empty");
+                            if let Some(snapshot) = &last_snapshot { error = error.with_route_snapshot(snapshot.clone()); }
+                            return Err(error);
+                        }
+                    }
+                }
                 let limit = target.account.as_ref().map(crate::server::core::routing::max_concurrent_of).unwrap_or(0);
                 if connection.try_rebind(target.account_id.clone(), limit) { return Ok(target); }
                 if pinned.is_none() {

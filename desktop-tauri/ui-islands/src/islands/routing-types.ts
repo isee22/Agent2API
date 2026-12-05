@@ -50,6 +50,8 @@ export type RouteDecision = {
   stickyId?: string
   sessionId?: string
   sessionSource?: string
+  groupId?: string
+  groupName?: string
   configSnapshot?: { groupId?: string; groupName?: string; members?: Array<Omit<RouteMember, 'accounts'> & { accountCount: number }>; capturedAt: number; scope: string; strategy: string; sticky: string; priority?: string; providerScope?: RouteProviderScope; accountCount?: number; providerCount?: number }
   orderedTotal?: number
   blockedTotal?: number
