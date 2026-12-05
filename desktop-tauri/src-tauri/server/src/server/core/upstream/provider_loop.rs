@@ -228,7 +228,8 @@ async fn route_round_after_exhaustion(
         return Ok(true);
     }
     *queue_phase = true;
-    tried_ids.clear();
+    // 第三轮结束后保留 `tried_ids`：已经试过的账号不再给第 4 次机会；
+    // 只有「并发已满、从未被扫到」的候选还能进入准入队列等槽位。
     *switches_left = switch_total;
     let queue_wait = crate::server::core::runtime_capacity::limits().queue_wait_seconds;
     logging::console_line("[Upstream]", &format!(
