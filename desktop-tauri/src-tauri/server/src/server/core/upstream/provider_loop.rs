@@ -203,8 +203,9 @@ pub(super) fn take_switch(switches_left: &mut usize, total: usize) -> bool {
 /// 一轮候选扫完之后：前两轮等 3 秒再清空本轮已试集合重扫；第三轮不再重扫，
 /// 转入最后的并发准入队列（是否真的能排队由 `account_admission` 判定）。
 ///
-/// `exhausted` 只会在 `finish_failure` 确认「没有下一个可用对象」时置 true；
-/// 硬终止 / 指定账号 / 回放拦截不会走到这里，避免把不可重试的失败误重试三轮。
+/// `exhausted` 只会在 `finish_failure` 确认「没有下一个可用对象，且错误属于
+/// 429/408/425/5xx/网络这类等一会儿可能恢复的失败」时置 true；硬终止 /
+/// 指定账号 / 回放拦截 / 400 等请求级错误不会走到这里。
 async fn route_round_after_exhaustion(
     ctx: &ProviderContext<'_>,
     tried_ids: &mut Vec<String>,
